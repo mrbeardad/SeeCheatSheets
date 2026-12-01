@@ -867,7 +867,7 @@ Vis = SmithVisibility(Roughness, NoL, NoV)
 | Light     | 入射光辐射亮度                         |
 | Emissive  | 自发光                                 |
 
-![pbr](.\images\pbr.svg)
+![pbr](./images/pbr.svg)
 
 - NoL = max(N · L, 0)
 - NoV = max(N · V, 0)
