@@ -836,44 +836,44 @@ Material graph 定义 shader；Material Instance 覆盖已暴露参数；Dynamic
 - 性能重点看 shader instructions、texture sample 数、overdraw、translucency、复杂分支和过多 permutation
 
 ```
-最终颜色
-= Diffuse + Specular + Emissive
+Color
+≈ Diffuse + SpecularReflection + Emissive
 
 Diffuse
-≈ (1 - Metallic) × (1 - Fresnel) × BaseColor × Light × N·L
+≈ (1 - Metallic) × BaseColor / π
+  × Light × NoL
 
-Specular
-≈ Fresnel × F0 × BRDF(Roughness) × Light × N·L
+SpecularReflection
+≈ F × D × Vis × Light × NoL
 
-F0
-= lerp(0.08 × Specular, BaseColor, Metallic)
-= (1 - Metallic) × (0.08 × Specular) + Metallic × BaseColor
+F0 = lerp(0.08 × Specular, BaseColor, Metallic)
+
+F  = F0 + (1 - F0) × (1 - VoH)^5
+
+D   = GGX(Roughness, NoH)
+Vis = SmithVisibility(Roughness, NoL, NoV)
 ```
 
-- Base Color: 决定材质颜色
-  - 非金属: 主要影响 Diffuse 颜色
-  - 金属: 主要影响 Specular 反射颜色
+| 参数      | 含义                                   |
+| --------- | -------------------------------------- |
+| BaseColor | 非金属的漫反射颜色、金属的镜面反射颜色 |
+| Metallic  | 金属度                                 |
+| Specular  | 非金属的基础镜面反射率控制参数         |
+| Roughness | 微表面的粗糙程度                       |
+| F0        | 垂直入射时的镜面反射率                 |
+| F         | 当前角度下的菲涅尔反射率               |
+| D         | 微表面法线分布函数（GGX）              |
+| G         | 微表面遮蔽与阴影函数（Smith）          |
+| Light     | 入射光辐射亮度                         |
+| Emissive  | 自发光                                 |
 
-- Metallic: 决定颜色主要走哪条路径
-  - 0: 非金属，Diffuse 为主
-    - 光进入材质内部，经过散射后离开
-    - 颜色主要由 Base Color 决定
-    - 与观察角关系弱
-    - 表现为“物体自身的颜色”
-  - 1: 金属，Diffuse 消失，Specular 使用 Base Color
-    - 光在表面直接反射
-    - 颜色主要来自光源/环境（金属时由 Base Color 决定反射颜色）
-    - 强烈受观察角影响（Fresnel）
-    - 受 Roughness 影响高光的锐利程度
-    - 表现为“表面的反光”
+![pbr](.\images\pbr.svg)
 
-- Specular: 控制非金属的 F0（默认即可）
-  - 增大: 正视角反射增强
-  - 金属通常不使用它控制颜色
-
-- Roughness: 控制 Specular 的形状
-  - 小: 镜面、锐利高光
-  - 大: 粗糙、模糊反射
+- NoL = max(N · L, 0)
+- NoV = max(N · V, 0)
+- NoH = max(N · H, 0)
+- VoH = max(V · H, 0)
+- H = normalize(L + V)，所有方向向量均已归一化。
 
 PBR 重要输入：
 
