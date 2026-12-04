@@ -234,7 +234,9 @@ SwapChain 提交缓冲区给 DWM 时可以使用 `IDXGISwapChain1::Present1` 的
 
 > [Graphics pipeline](https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-graphics-pipeline)
 
-![Graphics pipeline](images/graphicspipeline.png)
+| Direct3D 11 Graphics Pipeline | Direct3D 12 Graphics Pipeline |
+| :---: | :---: |
+| ![Direct3D 11 Graphics Pipeline](images/graphicspipeline.png) | ![Direct3D 12 Graphics Pipeline](images/pipelinedx12.png) |
 
 #### Input Assembler Stage
 
