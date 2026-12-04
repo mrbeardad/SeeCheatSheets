@@ -21,7 +21,7 @@ DirectX 包含了多套 API 用于增强图形和游戏的交互，其中最主�
 
 > - 不要混用 DXGI 1.0 (IDXGIFactory) 和 DXGI 1.1 (IDXGIFactory1)
 > - 不要在 DllMain 中调用 DXGI，因为 DXGI 可能需要加载 DLL
-> - 不要再窗口线程中等待渲染线程，调用 Present 时渲染线程会同步等待 (SendMessage) 窗口线程
+> - 不要在窗口线程中等待渲染线程，调用 `Present` 时渲染线程会同步等待 (`SendMessage`) 窗口线程
 
 以下情况可能会触发错误 `DXGI_ERROR_DEVICE_REMOVED` 或 `DXGI_ERROR_DEVICE_RESET`
 
@@ -29,48 +29,50 @@ DirectX 包含了多套 API 用于增强图形和游戏的交互，其中最主�
 - 系统切换使用显卡
 - 显卡未响应或被重置
 - 显卡被插入或移除
-- GPU 超时检测和恢复
+- GPU 超时检测和恢复（TDR）
 
-可以在调用 `IDXGISwapChain::Present` 或 `WM_SIZE` -> `IDXGISwapChain::ResizeBuffers` 后检测并处理，届时需要销毁所有 DXGI 资源并重新创建
+可以在调用 `IDXGISwapChain::Present` 或 `WM_SIZE` -> `IDXGISwapChain::ResizeBuffers` 后检测并处理，届时需要销毁所有 DXGI/D3D 资源并重新创建
 
 ### Device
 
-`IDXGIDevice` 通常使用 D3D API 如 `D3D11CreateDevice`/`D3D12CreateDevice` 来构造，`ID3D11Device`/`ID3D12Device` 均实现了 `IDXGIDevice` 接口
+`IDXGIDevice` 通常通过 D3D11 API（如 `D3D11CreateDevice`）创建，再由 `ID3D11Device` `QueryInterface` 获取；**`ID3D12Device` 不实现 `IDXGIDevice`**（D3D12 改为直接将 `ID3D12CommandQueue` 传给 DXGI 创建 SwapChain）
 
-在 DXGI 中`IDXGIDevice` 负责创建资源和提交指令，但在上层的 D3D API 中则将其功能拆分出来了
+在 DXGI 中 `IDXGIDevice` 负责创建资源和提交指令，但在上层的 D3D API 中将其职责拆分：
 
-- 在 D3D11 中
-  - `ID3D11Device` 负责创建资源对象
-  - `ID3D11DeviceContext` 负责录制 GPU 指令并在适当时机自动提交
+- D3D11
+  - `ID3D11Device`：线程安全，负责创建资源对象
+  - `ID3D11DeviceContext`：非线程安全，分为 Immediate Context（负责录制并提交指令）和 Deferred Context（多线程录制 `ID3D11CommandList`，最终在 Immediate Context 上 `ExecuteCommandList`）
+  - Immediate Context 自动提交时机：
     - 指令缓冲区满时
-    - CPU 同步等待 GPU 结果时，比如 `ID3D11DeviceContext::Map` 或 `ID3D11DeviceContext::GetData` 等
+    - CPU 同步等待 GPU 结果时，如 `Map`（非 discard/no-overwrite）或 `GetData`
     - 调用 `IDXGISwapChain::Present` 时
     - 调用 `ID3D11DeviceContext::Flush` 时
-- 在 D3D12 中则更加底层
-  - `ID3D12Device` 负责创建资源对象
-  - `ID3D12CommandList` 负责录制 GPU 指令
-  - `ID3D12CommandQueue` 负责提交指令，不同类型的 CommandQueue 可以并行提交指令（比如图形、拷贝、计算等）
+- D3D12
+  - `ID3D12Device`：负责创建资源、PSO、Heap、Descriptor 等对象
+  - `ID3D12CommandList`：负责录制 GPU 指令（配合 `ID3D12CommandAllocator` 使用，支持多线程并发录制）
+  - `ID3D12CommandQueue`：负责提交指令，不同类型的 Queue（Direct / Compute / Copy）可并行执行
 
 ### Resource
 
 > [Resources](https://learn.microsoft.com/en-us/windows/win32/direct3d10/d3d10-graphics-programming-guide-resources)
 
-D3D 资源即对数据结构的抽象，其通常存储于 GPU 显存中用作渲染管线的输入输出
+D3D 资源即对数据结构的抽象，通常存储于 GPU 显存中用作渲染管线的输入输出
 
 - Buffer
   - Vertex
   - Index
   - Constant
+  - Structured / Raw (`ByteAddressBuffer`)
 - Texture
   - 1D (Array)
   - 2D (Array)
   - 3D
 
-Vertex Buffer 用于存储结构化数据的数组，比如上图中每个元素是一个包含节点位置、法线、纹理坐标的结构
+Vertex Buffer 用于存储结构化顶点数据的数组，如下图中每个元素包含顶点位置、法线、纹理坐标等
 
 ![vertex_buffer](images/vertex_buffer.png)
 
-Index Buffer 用于存储索引的数组，因为节点信息通常有大量的重复，使用索引来引用节点数据可以减少冗余
+Index Buffer 用于存储顶点索引的数组，顶点数据通常有大量重复，使用索引引用可减少冗余
 
 ![index_buffer](images/index_buffer.png)
 
@@ -78,23 +80,36 @@ Constant Buffer 用于为着色器提供常量
 
 ![constant_buffer](images/constant_buffer.png)
 
-Texture 纹理是用于存储像素的数组，特别地，纹理支持多重采样和多级贴图
+- **对齐坑**：HLSL 按 16 字节（`float4`）打包，成员不能跨 16 字节边界（如 `float3` 后接 `float2` 会跳过 4 字节对齐到下一个 16 字节边界）；数组元素按 16 字节对齐
+- **大小对齐**：D3D11 要求 `ByteWidth` 为 16 的倍数；D3D12 的 CBV 地址与大小均需 256 字节对齐
+
+Texture 纹理是用于存储像素的数组，支持多重采样（MSAA）和多级贴图（mipmap）
 
 ![texture1d](images/texture1d.png)
 ![texture2d](images/texture2d.png)
 ![texture3d](images/texture3d.png)
 
-Subresources 同于引用内部资源，某些资源内部可以包含多个资源，比如每个 LOD 都是一个独立资源。通过一个索引数据来引用子资源，索引编号如上图。可以用 `D3D11CalcSubresource` 来计算资源索引，其中 Array Slice 表示第几个 texture，Mip Slice 表示第几级 mip
+Subresources 用于引用资源内部的单个子资源（如每个 mip 或每个 array 元素都是独立子资源），索引编号如下图。可用 `D3D11CalcSubresource` / `D3D12CalcSubresource` 计算索引，其中 Array Slice 表示第几个 texture，Mip Slice 表示第几级 mip
 
 ![subresource](images/subresource.png)
 ![arrayslice](images/arrayslice.png)
 ![mipslice](images/mipslice.png)
 
-每个元素的格式分为两类，强类型和弱类型。强类型即再创建资源时就指定，且不可再更改，可以被优化。弱类型资源则通过资源视图来引用，只要元素位长相同就可以重新解释为不同的类型。
+每个元素的格式分为强类型（Typed）和弱类型（Typeless）。强类型在创建资源时即固定格式，不可更改，利于驱动优化；弱类型资源则通过 Resource View 解释为具体格式，只要元素位长兼容即可按不同视图绑定（如同一份深度缓冲既作 DSV 写入又作 SRV 读取）。
+
+**Resource View（资源视图）**：资源本身只是内存布局，必须通过 View 绑定到管线（D3D12 中对应 Descriptor）
+
+| View                      | 用途                     | 常见场景                               |
+| ------------------------- | ------------------------ | -------------------------------------- |
+| SRV (Shader Resource View) | 着色器只读               | 纹理采样、`StructuredBuffer`           |
+| RTV (Render Target View)   | OM 阶段颜色输出          | Back buffer、GBuffer、offscreen RT     |
+| DSV (Depth Stencil View)   | OM 阶段深度/模板测试写入 | Depth buffer、shadow map               |
+| UAV (Unordered Access View)| 着色器随机读写           | Compute shader 输出、RWTexture/RWBuffer |
+| CBV (Constant Buffer View) | 着色器常量输入（D3D12 显式视图） | 每帧/每物体常量                |
 
 > [D3D11_USAGE](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_usage)
 
-**GPU 资源如何与 CPU 内存交互？**
+**GPU 资源如何与 CPU 内存交互（D3D11）？**
 
 | Resource Usage | Default | Immutable | Dynamic | Staging |
 | -------------- | ------- | --------- | ------- | ------- |
@@ -122,14 +137,19 @@ Subresources 同于引用内部资源，某些资源内部可以包含多个资�
 - GPU -> CPU
   - `ID3D11DeviceContext::Map` (Staging)
 
-4 种类型针对不同应用场景做了优化，同一个类型，GPU 访问优化好，CPU 访问优化自然就差，反之亦然。其中只有 Dynamic 和 Staging 可以利用 Map 将虚拟内存映射到 GPU 显存，Map 调用是同步的，需要等待 GPU 将资源更新完毕才返回，CPU 使用完资源后需要成对的调用 Unmap 来将数据异步写到 GPU。
+4 种类型在 CPU/GPU 访问性能间做权衡。只有 Dynamic 和 Staging 可用 `Map` 映射到 CPU 虚拟地址，使用完毕后需成对调用 `Unmap`：
 
-### SwapChian
+- `Dynamic` + `D3D11_MAP_WRITE_DISCARD`：驱动内部做 buffer renaming，分配新显存块，**不阻塞 GPU**（适合每帧更新的 CB/VB）
+- `Dynamic` + `D3D11_MAP_WRITE_NO_OVERWRITE`：承诺不覆盖 GPU 正在读取的区域，**不阻塞 GPU**（适合单帧多次追加写入）
+- `Staging` 读回（或非 discard/no-overwrite 映射）：若 GPU 尚在使用该资源，默认**同步阻塞**直到 GPU 完成；可传 `D3D11_MAP_FLAG_DO_NOT_WAIT` 改为直接返回 `DXGI_ERROR_WAS_STILL_DRAWING`
+
+### SwapChain
 
 > [DXGI overview](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/d3d10-graphics-programming-guide-dxgi)  
 > [Present Latency, DWM and Waitable Swapchains](https://jackmin.home.blog/2018/12/14/swapchains-present-and-present-latency/)  
 > [Sample Application for Direct3D 12 Flip Model Swap Chains](https://www.intel.com/content/www/us/en/developer/articles/code-sample/sample-application-for-direct3d-12-flip-model-swap-chains.html)  
-> [Advanced API Performance: Swap Chains](https://developer.nvidia.com/blog/advanced-api-performance-swap-chains/)
+> [Advanced API Performance: Swap Chains](https://developer.nvidia.com/blog/advanced-api-performance-swap-chains/)  
+> [Variable refresh rate displays](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/variable-refresh-rate-displays)
 
 SwapChain 新的构造函数（如 `IDXGIFactory2::CreateSwapChainForHwnd`）通常需要如下步骤
 
@@ -147,11 +167,14 @@ SwapChain 新的构造函数（如 `IDXGIFactory2::CreateSwapChainForHwnd`）通
   4. `ID3D12Device::CreateCommandQueue`
   5. `IDXGIFactory2::CreateSwapChainForHwnd`
 
-SwapChain 有若干个缓冲区，通常会将其中一个作为渲染目标，渲染完成后会将缓冲区内容输出到窗口，SwapChain 有两种工作模型与 DWM(Desktop Window Manager) 交互：新的 Flip 和旧的 Blt
+SwapChain 有若干个缓冲区，通常将其中一个作为渲染目标，渲染完成后输出到窗口。SwapChain 与 DWM（Desktop Window Manager）有两种工作模型：新的 Flip 和旧的 Blt
 
 Blt 模式下（指定 `DXGI_SWAP_EFFECT_DISCARD` 或 `DXGI_SWAP_EFFECT_SEQUENTIAL`），SwapChain 的后缓冲区需要先位块传输到 DWM 中的前缓冲区，再进行窗口合成，然后显示到屏幕。
 
-Flip 模式下（指定 `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` 或 `DXGI_SWAP_EFFECT_FLIP_DISCARD`），SwapChain 的所有缓冲区与 DWM 共享，所以节约了一次复制，但是 DWM 无法读取正在被使用的缓冲区（比如用作渲染目标），所以 Flip 模式下 SwapChain 至少需要 2 个缓冲区。在 D3D11 中只需要访问将第一个缓冲区作为渲染目标即可，调用`Present`会自动切换；而在 D3D12 中需要手动指定用作渲染目标的缓冲区索引。
+Flip 模式下（指定 `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` 或 `DXGI_SWAP_EFFECT_FLIP_DISCARD`），SwapChain 的所有缓冲区与 DWM 共享，节约了一次复制；但 DWM 无法读取正在用作渲染目标的缓冲区，所以 Flip 模式下至少需要 2 个缓冲区。
+
+- D3D11：只需将索引 0 的缓冲区作为渲染目标，调用 `Present` 后内部自动轮转；**坑：Flip 模式下每次 `Present` 后会自动解绑 RTV，下一帧必须重新 `OMSetRenderTargets`**
+- D3D12：需在每帧通过 `IDXGISwapChain3::GetCurrentBackBufferIndex()` 手动获取当前 back buffer 索引
 
 ![flip](images/flip.png)
 
@@ -159,78 +182,81 @@ SwapChain 提交缓冲区给 DWM 时可以使用 `IDXGISwapChain1::Present1` 的
 
 ![dirty](images/dirty.png)
 
-假设一共 n 个缓冲区，则作为当前渲染目标的缓冲区中的内容是前 n 帧，为了更新当前帧，除了渲染当前帧的脏矩形外，还需要拷贝部分前 n-1 帧的脏矩形。
+假设一共 n 个缓冲区，则作为当前渲染目标的缓冲区中保存的是距今 n 帧前的内容；为了更新当前帧，除了渲染当前帧的脏矩形外，还需要拷贝过去 n-1 帧的脏矩形并集。
 
 ![dirty2](images/dirty2.png)
 
-对于 Blt 模式，若只有一个缓冲区则无需跟踪脏矩形，因为每帧都全部重绘，若有多个缓冲区，则与 Flip 模式类似。且 Blt 模式无法使用滚动区域，除此之外多重采样无法与增量更新同时使用。脏矩形更新计算公式如下，0 代表当前缓冲区，buffer 为缓冲区数量。
+对于 Blt 模式，若只有一个缓冲区则无需跟踪脏矩形（每帧全量重绘）；若有多个缓冲区则与 Flip 模式类似。Blt 模式无法使用滚动区域，且多重采样无法与增量更新同时使用。脏矩形更新计算公式如下，0 代表当前缓冲区，buffer 为缓冲区数量。
 
 ![dirty3](images/dirty3.png)
 
 完整渲染工作流程（以窗口化 Flip 模式为例）：
 
-1. CPU 阶段：CPU 录制用于渲染当前帧的指令（比如图形、拷贝、计算等）并提交到 GPU
-
+1. CPU 阶段：CPU 录制用于渲染当前帧的指令（图形、拷贝、计算等）并提交到 GPU
 2. CPU 提交阶段：当命令队列超过最大值时，`Present` 等待上帧 GPU 渲染完成再提交
-
 3. GPU 阶段：GPU 开始渲染当前帧并将结果写入 Back Buffer 并交换到 Front Buffer
-
-4. DWM 阶段：等到下个 VBLANK 时 DWM 被唤醒然后读取应用的 Front Buffer 进行合成（若 1 个 VBLANK 期间完成了多次步骤 1~3 则意味着只有最后渲染的帧被显示），并将最终渲染结果输出到它自己的 Front Buffer
-
-5. Display 阶段：再等到下个 VBLANK 时通过 DAC 将 DWM 的 Front Buffer 输出到屏幕
+4. DWM 阶段：等到下个 VBLANK 时 DWM 被唤醒，读取应用的 Front Buffer 进行合成（若 1 个 VBLANK 期间完成了多次步骤 1~3 则只有最后渲染的帧被显示），并将结果输出到 DWM 的 Front Buffer
+5. Display 阶段：再等到下个 VBLANK 时将 DWM 的 Front Buffer 输出到屏幕
 
 ![present](images/present.png)
 
 通常情况：2 Buffer, 3 Maximum Frame Latency, Present Without Vsync, CPU Time < GPU Time
 
-如下图，当 GPU 渲染时间大于 CPU 渲染时间（即性能瓶颈在 GPU）时，为了限制 CPU 一直提交渲染指令给 GPU 而导致指令累积，然后导致帧延迟无限增大，提供了 Maximum Frame Latency 机制来限制已提交但未完成的帧数量，当超过限制时 `Present` 调用会阻塞直到队列中有一帧渲染完成
+如下图，当 GPU 渲染时间大于 CPU 渲染时间（性能瓶颈在 GPU）时，为了限制 CPU 持续提交指令导致帧延迟无限增大，DXGI 提供 Maximum Frame Latency 机制限制已提交但未完成的帧数；超过限制时 `Present` 会阻塞直到队列中有一帧渲染完成。
 
 ![present1](images/present1.png)
 
-可以利用 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` 来将 `Present` 的延迟提前到 CPU 阶段之前从而降低帧内延迟，代价是 FPS 可能会降低。若渲染时长超过一个 VBLANK 则至少需要设置最大帧延迟为 2 来保证让 CPU 和 GPU 可以并行运行。
+可利用 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` 将 `Present` 的等待提前到 CPU 阶段之前，从而降低帧内延迟（代价是 FPS 可能略降）。若渲染时长超过一个 VBLANK，则至少需要设置最大帧延迟为 2 以保证 CPU 和 GPU 并行运行。
 
 ![present2](images/present2.png)
 
-除此之外，还可以利用全屏模式或全屏窗口可以降低 DWM 引入的延迟，因为此时直接将应用的 Front Buffer 输出到屏幕
+除此之外，全屏模式或无边框全屏窗口（Independent Flip / Direct Flip）可绕过 DWM 合成直接将应用的 Front Buffer 输出到屏幕，从而降低 DWM 引入的延迟：
 
-- `IDXGIFactory::MakeWindowAssociation`：监听窗口消息，`Alt+Enter` 切换全屏模式，`Print-Screen` 截屏
-- `IDXGISwapChain::SetFullscreenState`：切换全屏模式，通常步骤如下
-
-  1. `IDXGISwapChain::GetContainingOutput` 选择一个合适的屏幕
-  2. `IDXGIOutput::FindClosestMatchingMode` 选择一个合适的屏幕分辨率
+- `IDXGIFactory::MakeWindowAssociation`：控制是否拦截窗口消息，如 `Alt+Enter` 切换全屏、`Print-Screen` 截屏
+- `IDXGISwapChain::SetFullscreenState`：切换独占全屏模式，通常步骤如下：
+  1. `IDXGISwapChain::GetContainingOutput` 选择合适的屏幕
+  2. `IDXGIOutput::FindClosestMatchingMode` 选择合适的屏幕分辨率
   3. `IDXGISwapChain::ResizeTarget` 调整窗口大小/屏幕分辨率
-  4. 触发 `WM_SIZE` 消息
-     1. 释放所有 SwapChain 相关的 Buffer
-     2. `IDXGISwapChain::ResizeBuffers` 调整 Buffer 大小
-     3. 重新获取 SwapChain 相关的 Buffer
+  4. 触发 `WM_SIZE` 消息：释放所有 SwapChain 相关的 Buffer → `IDXGISwapChain::ResizeBuffers` → 重新获取 Buffer
   5. `IDXGISwapChain::SetFullscreenState` 切换全屏模式
+- `DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH`：全屏模式下调用 `ResizeTarget` 时自动切换显示器分辨率
+- 全屏模式下如果 Target 大小与 Buffer 大小不匹配，或 `DXGI_MODE_DESC` 刷新率与屏幕不匹配，Flip 模式可能退化（甚至无法走 Direct Flip）
+- 现代实践：D3D12 仍支持 `SetFullscreenState`，但微软已不推荐独占全屏（Win10+ Fullscreen Optimizations 会将独占全屏转为优化无边框全屏）；推荐 **Borderless Fullscreen + Flip Model + `ALLOW_TEARING`**。UWP / `CreateSwapChainForComposition` 不支持独占全屏
+- 注意退出独占全屏模式后再释放 SwapChain
 
-- `DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH` 该创建标志使得全屏模式下调用 `IDXGISwapChain::ResizeTarget` 会自动设置屏幕分辨率
-- 全屏模式下如果 Target 大小和 Buffer 大小不匹配，或 DXGI_MODE_DESC 设置的刷新率与屏幕不匹配，则 Flip 模式会退化为 Blt 模式
-- 有窗口遮挡时自动退出全屏。D3D12 之后不再支持独占全屏，切换全屏状态后其他窗口仍可以显示在全屏窗口上
-- 注意退出全屏模式后再释放 SwapChain
-- 全屏时若缓冲区内容同时被读取到屏幕和写入渲染结果，则会出现画面撕裂，考虑以下 Nvidia 设置中的权衡
-  > 注意，FPS 和延迟的表现不能一概而论，其根据具体的情况而有所不同，比如渲染帧率和屏幕刷新率的比较、CPU 渲染延迟和 GPU 渲染延迟的比较
-  - Off：关闭垂直同步
-  - On：开启垂直同步
-  - Fast：关闭垂直同步，但当渲染帧率超过屏幕刷新率则丢弃多余帧
-  - Adaptive：开启垂直同步，但当渲染帧率低于屏幕刷新率时关闭
-  - Adaptive2：开启垂直同步，但帧率限制为屏幕刷新率的一半
-- 使用 `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` 和 `DXGI_PRESENT_ALLOW_TEARING` 是支持屏幕可变刷新率的必要条件
+**VSync 与画面撕裂**
+
+`IDXGISwapChain::Present(SyncInterval, Flags)` 决定垂直同步策略：
+
+| 设置                                                   | 行为                                                                 |
+| ------------------------------------------------------ | -------------------------------------------------------------------- |
+| `SyncInterval = 0`, `Flags = 0`                        | 关闭 VSync；窗口化 Flip 模式下仍由 DWM 合成，不撕裂（丢弃多余帧）    |
+| `SyncInterval = 0`, `DXGI_PRESENT_ALLOW_TEARING`       | 允许撕裂，且是支持 VRR（G-Sync / FreeSync）的必要条件（需创建时带 `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`） |
+| `SyncInterval = 1`                                     | 开启 VSync，等待 1 个 VBLANK（帧率上限 = 刷新率）                    |
+| `SyncInterval = 2`                                     | 等待 2 个 VBLANK（帧率上限 = 刷新率 / 2）                            |
+
+> 注意：FPS 和延迟表现取决于渲染帧率与屏幕刷新率的关系，以及瓶颈在 CPU 还是 GPU。驱动面板常见策略（如 Nvidia）：Off（关 VSync）、On（开 VSync）、Fast（关 VSync 但超过刷新率丢弃多余帧）、Adaptive（低于刷新率时自动关闭 VSync）、Adaptive Half（半刷新率）。
 
 ### Misc
 
-- [Desktop Duplication API](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api)
-- [Multi-adapter systems](https://learn.microsoft.com/en-us/windows/win32/direct3d12/multi-engine)
-- [Improved usage of shared resources and synchronized events](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-1-2-improvements#improved-usage-of-shared-resources-and-synchronized-events)
-- [Waiting on an event when rendering is unnecessary](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/waiting-when-occluded)
-- [Variable refresh rate displays](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/variable-refresh-rate-displays)
-- [Use DirectX with Advanced Color on high/standard dynamic range displays](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range)
-- [Using gamma correction](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/using-gamma-correction)
+- [Desktop Duplication API](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api)：高效捕获桌面帧（录屏/远程桌面常用）
+- [Multi-adapter systems](https://learn.microsoft.com/en-us/windows/win32/direct3d12/multi-engine)：多 GPU / 多引擎协作
+- [Improved usage of shared resources and synchronized events](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-1-2-improvements#improved-usage-of-shared-resources-and-synchronized-events)：跨进程/跨设备共享显存与 `IDXGIKeyedMutex`
+- [Waiting on an event when rendering is unnecessary](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/waiting-when-occluded)：窗口被遮挡时暂停渲染
+- [Use DirectX with Advanced Color on high/standard dynamic range displays](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range)：HDR 输出与色彩空间配置
 
-## Direct3D 11
+## Direct3D 11 vs 12
 
-### Graphics Pipeline
+| 维度             | Direct3D 11（驱动隐式管理）                             | Direct3D 12（应用显式控制）                                             |
+| ---------------- | ------------------------------------------------------- | ----------------------------------------------------------------------- |
+| 显存与资源       | `D3D11_USAGE` + 驱动托管内存                            | `ID3D12Heap`（Default/Upload/Readback）+ Committed / Placed Resource    |
+| 资源绑定         | 槽位绑定（`VSSetConstantBuffers` 等），单 View 绑定      | `Root Signature` + `Descriptor Heap`（Descriptor Table / Root CBV/SRV/UAV） |
+| 管线状态         | 分散设置（VS/PS/Blend/Depth/Rasterizer 各自绑定），驱动运行期编译合并 | 预编译不可变的 `PSO`（Pipeline State Object），减少运行时卡顿           |
+| 指令录制与提交   | Immediate Context（单线程）+ Deferred Context           | `CommandAllocator` + `CommandList`（多线程录制）→ `CommandQueue::ExecuteCommandLists` |
+| 资源状态与同步   | 驱动自动追踪读写依赖并插入屏障                          | 显式 `Resource Barrier`（Legacy / Enhanced Barriers）+ `ID3D12Fence`（CPU-GPU / Queue 间同步） |
+| 调试与容错       | 驱动兜底多，上手快                                      | 几乎无兜底，开发期必须开启 Debug Layer + GPU-Based Validation           |
+
+## Graphics Pipeline
 
 > [Graphics pipeline](https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-graphics-pipeline)
 
@@ -238,114 +264,195 @@ SwapChain 提交缓冲区给 DWM 时可以使用 `IDXGISwapChain1::Present1` 的
 | :---: | :---: |
 | ![Direct3D 11 Graphics Pipeline](images/graphicspipeline.png) | ![Direct3D 12 Graphics Pipeline](images/pipelinedx12.png) |
 
-#### Input Assembler Stage
+> D3D11 各可编程着色器阶段（`VS` / `HS` / `DS` / `GS` / `PS` / `CS`）遵循统一的绑定模式：`Create<Stage>Shader`、`<Stage>SetShader`、`<Stage>SetConstantBuffers`、`<Stage>SetShaderResources`、`<Stage>SetSamplers`（CS 额外有 `CSSetUnorderedAccessViews`）。
 
-输入装配阶段负责将输入数据装配到渲染管线并附加系统生成值，对应节点着色器的输入数据的结构类型
+### Input Assembler Stage
 
-> - `CreateBuffer`
-> - `IASetVertexBuffers`
-> - `IASetIndexBuffer`
-> - `CreateInputLayout`
-> - `IASetInputLayout`
-> - `IASetPrimitiveTopology`
+输入装配阶段负责从 Vertex/Index Buffer 读取图元数据、装配图元并附加系统生成值（如 `SV_VertexID`、`SV_InstanceID`），对应顶点着色器的输入布局（`InputLayout` / `IASetPrimitiveTopology`）。
 
-#### Vertex Shader Stage
+**Instancing**：一次 draw call 绘制同一 mesh、同一 shader/state 的多个 instance，减少 CPU 提交开销（`DrawInstanced` / `DrawIndexedInstanced`）
 
-节点着色器输入一个节点并输出一个节点，节点着色器会处理 IA 阶段输入的每个节点（包括邻接节点），通常负责坐标变换、纹理采样等
+| Instance 数据来源          | 做法                                                                                          |
+| -------------------------- | --------------------------------------------------------------------------------------------- |
+| Per-instance vertex buffer | input element 设 `D3D11_INPUT_PER_INSTANCE_DATA`，`InstanceDataStepRate = 1` 即每个 instance 前进一个元素 |
+| `SV_InstanceID`            | VS 中用它索引 `StructuredBuffer` / constant buffer 中的 instance data                         |
+
+- GPU-driven：`DrawIndexedInstancedIndirect`（D3D12 用 `ExecuteIndirect`），instance 数量由 GPU culling 结果写入 argument buffer
+- 坑：`SV_InstanceID` 总是从 0 开始，不包含 `StartInstanceLocation`；但 per-instance vertex buffer 的读取会加上该偏移
+- 不同 mesh 不能合并到一个 instanced draw，需要 merge mesh 或 multi-draw indirect
+
+### Vertex Shader Stage
+
+顶点着色器输入一个顶点并输出一个顶点，处理 IA 阶段输入的每个顶点（包括邻接顶点），通常负责坐标变换、蒙皮、顶点属性计算等
 
 - [Transformations](https://learnopengl-cn.github.io/01%20Getting%20started/07%20Transformations/)
-
   - 向量与标量运算：加法、乘法
   - 向量与向量运算：取反、加法、长度、点乘、叉乘
   - 向量与矩阵运算：单位、平移、旋转、缩放
-
 - [Coordinate Systems](https://learnopengl-cn.github.io/01%20Getting%20started/08%20Coordinate%20Systems/)
+  - 局部空间 (Local Space) → 世界空间 (World Space) → 观察空间 (View Space) → 裁剪空间 (Clip Space / 齐次空间，参考 [D3DXMatrixPerspectiveFovLH](https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dxmatrixperspectivefovlh)) → 屏幕空间 (Screen Space)
+  - FOV 通常使用垂直角度（fovy），因为屏幕宽度比例变化比高度更常见
+  - 透视投影输出齐次坐标，clip space 中 $w_c = Z$，可在透视除法前直接用 $w_c$ 做视锥裁切（$-w_c \le x_c, y_c \le w_c,\ 0 \le z_c \le w_c$）；透视除法后 NDC 的 $z = \frac{Z_f}{Z}\frac{Z-Z_n}{Z_f-Z_n}$（按 $1/Z$ 分布），这样才能在屏幕空间线性插值 $1/Z$ 以实现透视正确插值，代价是标准 Z 下精度集中在近平面附近、远处易 z-fighting（解法见 [Reverse-Z](#depth-test)）
 
-  - 局部空间(Local Space)
-  - 世界空间(World Space)
-  - 观察空间(View Space)
-  - 裁剪空间(Clip Space, 或者称为齐次空间(Homogeneous Space)), [D3DXMatrixPerspectiveFovLH](https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dxmatrixperspectivefovlh)
-  - 屏幕空间(Screen Space)
-    > - FOV 通常使用垂直角度(fovy)，因为屏幕的宽度差异比高度差异更加常见
-    > - 将笛卡尔坐标 (x, y, z, 1) 转换为标准化设备坐标 (NDC)，也就是 x 和 y 范围 [-1, 1]，z 范围 [0, 1]，
-    >   使用映射公式 $\frac{Z_f}{Z}\frac{Z-Z_n}{Z_f-Z_n}$ 而非 $\frac{Z-Z_n}{Z_f-Z_n}$，不仅可以在透视除法之前直接使用 w 分量来裁切，还可以将深度的更多精度范围留给近处的物体
+### Tessellation Stages
 
-> - `CreateVertexShader`
-> - `VSSetShader`
-> - `VSSetSamplers`
-> - `VSSetShaderResourc`
-> - `VSSetConstantBuffers`
+镶嵌阶段负责动态曲面细分
 
-#### Tessellation Stages
+- Hull-Shader Stage：计算细分因子（tessellation factors）并处理控制点
+- Tessellator Stage：固定功能，按细分因子生成细分网格
+- Domain Shader Stage：根据细分坐标计算新顶点的最终位置与属性
 
-镶嵌阶段通常负责动态曲面细分
+### Geometry Shader Stage
 
-- Hull-Shader Stage
-- Tessellator Stage
-- Domain Shader Stage
+几何着色器输入一个图元（可包含邻接顶点）并输出 `tristrip`、`linestrip` 或 `pointlist`，可用于动态粒子、毛发生成、阴影体积等；**注意现代 GPU 上 GS 往往性能较差（受限于输出缓冲与并行度），大量场景已改用 Compute Shader 或 Mesh Shader（D3D12）替代**。
 
-#### Geometry Shader Stage
+### Stream Output Stage
 
-几何着色器输入一个图元（可以包含邻接节点）并输出 tristrip, linestrip 或 pointlist，通常负责实现多种图形算法，比如
+流输出阶段（`SOSetTargets`）可将 GS 或 VS 的输出结果写回 Buffer（输出格式转为不带邻接顶点的 triangle/line/point list），供后续管线重新绑定或读回 CPU。
 
-- 动态粒子系统
-- 毛发生成
-- 阴影体积生成
-- 等等
+### Rasterizer Stage
 
-> - `CreateGeometryShader`
-> - `CreateGeometryShaderWithStreamOutput`
-> - `GSSetShader`
-> - `GSSetSamplers`
-> - `GSSetShaderResourc`
-> - `GSSetConstantBuffers`
+光栅化阶段（`RSSetViewports` / `RSSetScissorRects` / `RSSetState`）负责：
 
-#### Stream Output Stage
+1. 接收未做透视除法的齐次坐标（观察空间视角下 x 轴向右、y 轴向上、z 轴向远）
+2. 图元裁切（视锥裁切）和剔除（背面剔除）
+3. 透视除法，将顶点坐标归一化到 NDC（$-1.0 \le x, y \le 1.0;\ 0 \le z \le 1.0$）
+4. 视口变换到屏幕坐标（原点在左上角，x 轴向右、y 轴向下），再应用剪刀矩形（Scissor Rect）裁切，参考 [What is the purpose of glScissor?](https://gamedev.stackexchange.com/questions/40704/what-is-the-purpose-of-glscissor)
+5. 按 [Rasterization Rules](https://learn.microsoft.com/en-us/windows/win32/direct3d11/d3d10-graphics-programming-guide-rasterizer-stage-rules)（top-left rule）决定覆盖哪些像素/采样点
+6. 多重采样与属性插值（[Center or Centroid?](https://www.opengl.org/pipeline/article/vol003_6/)，见 [Anti-Aliasing](#anti-aliasing)）
 
-流输出阶段可以将几何着色器或节点着色器的输出结果拷贝到单独的 Buffer 中，输出格式转换为不带邻接节点的 triangle/line/point list，这些 Buffer 可以重新绑定到渲染管线或传输到 CPU
+### Pixel Shader Stage
 
-> - `SOSetTargets`
+像素着色器对每个被覆盖的像素（或 MSAA sample）执行着色，并输出到 0 ~ 8 个 Render Target（MRT）。硬件以 2x2 quad 为单位调度执行以便计算屏幕空间导数（`ddx` / `ddy`）。
 
-#### Rasterizer Stage
+### Output Merger Stage
 
-光栅化阶段负责
+输出混合阶段（`OMSetDepthStencilState` / `OMSetBlendState` / `OMSetRenderTargets`）负责：
 
-1. 首先需要保证光栅化阶段的输入节点的坐标是未应用透视除法的齐次坐标 (节点坐标系原点位于摄像机中央，x 轴向右、y 轴向上、z 轴向远)
-2. 图元裁切和剔除，包括截头锥体剔除和背向剔除
-3. 应用透视除法将节点坐标归一化到 DNC (-1.0 <= x, y <= 1.0; 0 <= z <= 1.0)
-4. 计算节点的屏幕坐标 (节点坐标系原点位于屏幕左上角，x 轴向右、y 轴向下)
-   1. 将 DNC 缩放至 Viewport 大小
-   2. 再根据 Viewport 设置将像素映射到屏幕坐标
-   3. 最后应用剪刀矩形根据屏幕坐标进行裁切 [What is the purpose of glScissor?](https://gamedev.stackexchange.com/questions/40704/what-is-the-purpose-of-glscissor)
-5. 计算需要填充的像素坐标 [Rasterization Rules](https://learn.microsoft.com/en-us/windows/win32/direct3d11/d3d10-graphics-programming-guide-rasterizer-stage-rules)
-6. 计算屏幕像素属性，通常需要多重采样和属性插值 [Center or Centroid?](https://www.opengl.org/pipeline/article/vol003_6/)
-
-> - `RSSetViewports`
-> - `RSSetScissorRects`
-> - `CreateRasterizerState1`
-> - `RSSetState`
-
-#### Pixel Shader Stage
-
-像素着色器输入一个像素输出 0 ~ 8 个像素
-
-> - `CreatePixelShader`
-> - `PSSetShader`
-> - `PSSetSamplers`
-> - `PSSetShaderResourc`
-> - `PSSetConstantBuffers`
-
-#### Output Merger Stage
-
-输出混合阶段负责
-
-1. 深度测试
+1. 深度测试（尽可能提前到 PS 之前，见 [Depth Test](#depth-test)）
 2. 模板测试
-3. 像素混合
+3. 像素混合（[DirectX render to texture alpha blending](https://stackoverflow.com/a/27932112/21201111)）
 
-> - `CreateDepthStencilState`
-> - `OMSetDepthStencilState`
-> - `CreateBlendState1`
-> - `OMSetBlendState`: [DirectX render to texture alpha blending](https://stackoverflow.com/a/27932112/21201111)
-> - `CreateDepthStencilView`
-> - `OMSetRenderTargets`
+### Compute Shader
+
+Compute Shader（CS）独立于图形管线，用于通用 GPU 并行计算（软件 Hi-Z、GPU culling、光照剔除、粒子更新、后处理等）。
+
+- **调度模型**：CPU 调用 `Dispatch(X, Y, Z)` 启动 $X \times Y \times Z$ 个 Thread Group；每个 Group 内包含 `[numthreads(x, y, z)]` 个线程（通常取 32 或 64 的倍数以匹配 GPU warp/wavefront 大小）
+- **常用系统值**：
+  - `SV_GroupID`：当前 Group 在 Dispatch 中的 3D 索引
+  - `SV_GroupThreadID`：线程在 Group 内的 3D 索引
+  - `SV_DispatchThreadID`：线程在全局中的 3D 索引（`GroupID * numthreads + GroupThreadID`）
+  - `SV_GroupIndex`：线程在 Group 内扁平化后的 1D 索引
+- **共享内存与同步**：同 Group 内线程可通过 `groupshared` 变量共享片上高速内存，需用 `GroupMemoryBarrierWithGroupSync()` 同步；跨 Group 无法直接同步（需拆分 Dispatch 或使用原子操作）
+- **输入输出**：通过 SRV/CBV 读取，通过 **UAV**（`RWBuffer` / `RWStructuredBuffer` / `RWTexture2D`）随机读写；D3D12 中连续读写同一 UAV 之间需插入 UAV Barrier
+
+### Depth Test
+
+Depth/stencil test 逻辑上在 PS 之后，GPU 和应用会在多个层级提前剔除以减少 overdraw。按执行顺序：
+
+| 机制                                         | 时机          | 粒度                                  | 实现                         | 说明                                                                 |
+| -------------------------------------------- | ------------- | ------------------------------------- | ---------------------------- | -------------------------------------------------------------------- |
+| 软件 Hi-Z（Hi-Z occlusion culling）           | draw 之前     | object / instance / cluster / meshlet | 应用（通常为 compute shader） | 用 depth pyramid 测试包围盒，结果写入 indirect args；省掉整个 draw  |
+| 硬件 Hi-Z（Hierarchical Z / Coarse Z）        | 光栅化阶段    | tile                                  | GPU 固定功能，对应用透明     | 用 tile 的保守深度范围（min/max）整块剔除；只剔除，不确定时交给下一级 |
+| Early-Z                                      | PS 之前       | pixel/sample                          | GPU 固定功能                 | 完整 depth/stencil test，被遮挡的不执行 PS                           |
+| Late-Z                                       | PS 之后（OM） | pixel/sample                          | GPU 固定功能                 | 被遮挡的 PS 白执行                                                   |
+
+Reverse-Z 不是剔除阶段，而是 depth 编码方式，会改变以上所有层级的比较方向
+
+**退化为 Late-Z**：
+
+- PS 写 `SV_Depth`；改用 conservative depth（`SV_DepthGreaterEqual` / `SV_DepthLessEqual`）可保留部分提前剔除
+- PS 使用 `discard` / `clip` 或开启 alpha-to-coverage，深度是否写入要等 PS 结束才确定
+- PS 写 UAV 等有副作用的操作；可用 `[earlydepthstencil]` 强制在 PS 前测试
+- 硬件 Hi-Z 还可能因帧中途改变 depth comparison 方向而失效（依硬件而定）
+
+**软件 Hi-Z**：
+
+- Depth pyramid：mip0 为 depth，每级取 2x2 中最远的深度（标准 Z 取 max，Reverse-Z 取 min）
+- 测试：按包围盒的屏幕投影大小选 mip，使其只覆盖少量 texel；包围盒最近深度比这些 texel 的最远深度还远则剔除
+- 深度来自上一帧或本帧先画的 occluder，可能错剔，需 two-pass：用上一帧的 Hi-Z 剔除并绘制 → 用新 depth 重建 Hi-Z → 重新测试被剔除的物体，补画新可见的
+- 例：UE5 Nanite、GPU-driven pipeline
+
+**Reverse-Z**：
+
+> [Depth Precision Visualized](https://developer.nvidia.com/content/depth-precision-visualized)
+
+- 映射：near → 1，far → 0（投影矩阵中交换 near/far），可使用 infinite far plane
+- 原理：透视投影后 depth 按 1/z 分布，精度集中在 near 附近；float 在 0 附近精度最高，反转后正好补偿 far 处，减少远处 z-fighting
+- 需配合 `DXGI_FORMAT_D32_FLOAT`；`D24_UNORM` 为定点均匀分布，收益很小
+- 需同步修改：depth func（`LESS` → `GREATER`，`LESS_EQUAL` → `GREATER_EQUAL`）、depth clear 值（1.0 → 0.0）、`DepthBias` / `SlopeScaledDepthBias` 符号、软件 Hi-Z pyramid（改取 min）、depth 线性化和位置重建公式
+
+**实践**：
+
+- Opaque 物体按 front-to-back 排序
+- Depth Prepass（Z-Prepass）：先只写深度，主 pass 用 `EQUAL`（或 `LESS_EQUAL`，Reverse-Z 下为 `GREATER_EQUAL`）并关闭 depth write，使每个 pixel 只 shade 一次；代价是几何处理两遍
+- Transparent 物体按 back-to-front 绘制，关闭 depth write
+
+### Texture Sampling
+
+Sampler state 决定如何从 texture 读取值
+
+| 设置         | 选项                                | 用途                                                                                                                         |
+| ------------ | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Filter       | Point / Linear / Anisotropic        | magnification 用 bilinear；minification 用 mipmap 避免闪烁；trilinear 在相邻 mip 间再插值；anisotropic 改善斜视角表面 |
+| Address mode | Wrap / Mirror / Clamp / Border      | UV 超出 [0, 1] 时的处理                                                                                                      |
+| LOD          | `MipLODBias` / `MinLOD` / `MaxLOD` | 调整、限制 mip 选择                                                                                                         |
+| Comparison   | `ComparisonFunc` + `SampleCmp`     | shadow map 的硬件 PCF                                                                                                       |
+
+- mip level 由 UV 的屏幕空间导数（`ddx` / `ddy`）决定；PS 以 2x2 quad 为单位执行来求导数，小三角形会浪费 helper lanes（quad overdraw）
+- `Sample` 依赖隐式导数，通常只能在 PS 中使用（SM 6.6 起 CS 也支持）；其他 stage 用 `SampleLevel` / `SampleGrad`
+- 非 uniform 控制流中隐式导数未定义：先在分支外采样，或在分支外求导数后用 `SampleGrad`
+- `*_SRGB` format：采样时先转为 linear 再 filter，写入 RTV 时自动编码回 sRGB（参考 [Using gamma correction](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/using-gamma-correction)）
+
+### Anti-Aliasing
+
+Aliasing 来源：几何边缘（每个 pixel 只在中心采样一次）、纹理（由 mipmap 解决）、shading（高频 specular 等）
+
+| 方法        | 原理                                                                                     | 特点                                                                       |
+| ----------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| SSAA        | 以更高分辨率渲染后降采样，每个 sample 都执行 PS                                          | 质量最好，开销与 sample 数成正比                                           |
+| MSAA        | 每个 pixel 有多个 coverage/depth sample，PS 通常每 pixel 只执行一次，结果写入被覆盖的 sample，最后 resolve | 只处理几何边缘，对 shading/纹理 aliasing 无效；与 deferred shading 结合代价高 |
+| FXAA / SMAA | 对最终图像做 edge detection 后混合边缘                                                   | 便宜，纯后处理；会模糊细节，处理不了亚像素                                 |
+| TAA         | 每帧对 projection 加 sub-pixel jitter（如 Halton 序列），按 motion vector reproject history 并累积 | 处理各类 aliasing；易 ghosting/blur，需 neighborhood clamp；DLSS / FSR / XeSS 基于同类 temporal accumulation |
+
+MSAA 要点：
+
+- RT/DS 需用 `DXGI_SAMPLE_DESC { Count, Quality }` 创建，先用 `CheckMultisampleQualityLevels` 查询支持情况
+- Flip model swap chain 不支持 MSAA back buffer：先渲染到 MSAA RT，再用 `ResolveSubresource` 写入 back buffer
+- PS 输入 `SV_SampleIndex` 或使用 `sample` 插值修饰符会使 PS 按 sample 执行，代价接近 SSAA
+- `centroid` 插值：保证属性在三角形覆盖区域内插值，避免边缘 pixel 外插导致纹理采样错误
+- Alpha-to-coverage：用 PS 输出的 alpha 生成 coverage mask，让 alpha-tested 植被边缘也能被 MSAA 平滑
+
+## Frame Rendering
+
+### Render Pass
+
+Pass 是帧中的一个渲染步骤：一组共享输入输出的 draw/dispatch，通过声明「读哪些资源、写哪些资源」与其他 pass 连接
+
+典型 deferred rendering 帧：
+
+| Pass                  | 输入                                  | 输出                                 |
+| --------------------- | ------------------------------------- | ------------------------------------ |
+| Depth Prepass         | 场景几何                              | depth                                |
+| Shadow                | 场景几何                              | shadow map                           |
+| GBuffer               | 几何、材质纹理、depth                 | albedo / normal / roughness 等 RT    |
+| Lighting              | GBuffer、depth、shadow map            | HDR scene color                      |
+| Forward / Transparent | scene color、depth                    | scene color                          |
+| Post Process          | scene color、history、motion vector   | TAA、bloom、tonemapping 后的 LDR color |
+| UI                    | LDR color                             | back buffer                          |
+
+### Render Graph
+
+Render Graph（又称 Frame Graph，源自 Frostbite）把一帧描述为由 pass 和 resource 组成的 DAG，由框架统一管理资源与同步
+
+| 阶段    | 工作                                                                                                                        |
+| ------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Setup   | 每个 pass 声明读写的资源（创建 transient 资源或 import 外部资源）并注册执行回调                                              |
+| Compile | 剔除输出未被使用的 pass；计算资源生命周期；对生命周期不重叠的 transient 资源做 memory aliasing；推导并插入 resource barrier；安排 async compute |
+| Execute | 按拓扑序执行回调录制命令，可多线程录制 command list                                                                          |
+
+- Transient resource：由 graph 创建，只在本帧内存活；D3D12 中用 placed resource 共享 heap 实现 aliasing，切换时需 aliasing barrier，并用 clear / copy / `DiscardResource` 初始化
+- Imported resource：生命周期由外部管理，如 swap chain back buffer、TAA history，不参与 aliasing
+- 同一资源被多次写入时，每次写入产生新的 versioned handle，用来表达依赖顺序并保持 DAG
+- 有副作用的 pass（如 readback、写入下一帧要用的资源）需标记为不可剔除
+- 实现：UE 的 RDG（`FRDGBuilder::AddPass`），Unity SRP 的 RenderGraph
