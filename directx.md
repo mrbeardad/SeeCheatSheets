@@ -1,4 +1,4 @@
-            # DirectX
+# DirectX
 
 > [DirectX graphics and gaming](https://learn.microsoft.com/en-us/windows/win32/directx)
 
@@ -18,6 +18,8 @@ DirectX 包含了多套 API 用于增强图形和游戏的交互，其中最主�
     - `IDXGIDevice`：负责与显卡交互
       - `IDXGISwapChain`：负责与窗口交互
       - `IDXGIResource`：代表显存资源
+
+用 `IDXGIFactory1::EnumAdapters1` 枚举 `IDXGIAdapter1`，按需选择用于创建设备的 Adapter。
 
 > - 不要混用 DXGI 1.0 (IDXGIFactory) 和 DXGI 1.1 (IDXGIFactory1)
 > - 不要在 DllMain 中调用 DXGI，因为 DXGI 可能需要加载 DLL
@@ -49,8 +51,8 @@ DirectX 包含了多套 API 用于增强图形和游戏的交互，其中最主�
     - 调用 `ID3D11DeviceContext::Flush` 时
 - D3D12
   - `ID3D12Device`：负责创建资源、PSO、Heap、Descriptor 等对象
-  - `ID3D12CommandList`：负责录制 GPU 指令（配合 `ID3D12CommandAllocator` 使用，支持多线程并发录制）
   - `ID3D12CommandQueue`：负责提交指令，不同类型的 Queue（Direct / Compute / Copy）可并行执行
+  - `ID3D12CommandList`：负责录制 GPU 指令（配合 `ID3D12CommandAllocator` 使用，支持多线程并发录制）
 
 ### Resource
 
@@ -80,20 +82,9 @@ Constant Buffer 用于为着色器提供常量
 
 ![constant_buffer](images/constant_buffer.png)
 
-- **对齐坑**：HLSL 按 16 字节（`float4`）打包，成员不能跨 16 字节边界（如 `float3` 后接 `float2` 会跳过 4 字节对齐到下一个 16 字节边界）；数组元素按 16 字节对齐
-- **大小对齐**：D3D11 要求 `ByteWidth` 为 16 的倍数；D3D12 的 CBV 地址与大小均需 256 字节对齐
+Texture 是带格式的多维 texel 网格，不同于线性 Buffer；支持坐标采样（filter/address）、mipmap/array 子资源，并可用作渲染、深度或 MSAA 资源。其内部布局通常由 GPU 管理，CPU 拷贝需遵循 footprint（含 `RowPitch`）。
 
-Texture 纹理是用于存储像素的数组，支持多重采样（MSAA）和多级贴图（mipmap）
-
-![texture1d](images/texture1d.png)
-![texture2d](images/texture2d.png)
-![texture3d](images/texture3d.png)
-
-Subresources 用于引用资源内部的单个子资源（如每个 mip 或每个 array 元素都是独立子资源），索引编号如下图。可用 `D3D11CalcSubresource` / `D3D12CalcSubresource` 计算索引，其中 Array Slice 表示第几个 texture，Mip Slice 表示第几级 mip
-
-![subresource](images/subresource.png)
-![arrayslice](images/arrayslice.png)
-![mipslice](images/mipslice.png)
+![texture1d](images/texture1d.png) ![texture2d](images/texture2d.png) ![texture3d](images/texture3d.png)
 
 每个元素的格式分为强类型（Typed）和弱类型（Typeless）。强类型在创建资源时即固定格式，不可更改，利于驱动优化；弱类型资源则通过 Resource View 解释为具体格式，只要元素位长兼容即可按不同视图绑定（如同一份深度缓冲既作 DSV 写入又作 SRV 读取）。
 
@@ -107,9 +98,7 @@ Subresources 用于引用资源内部的单个子资源（如每个 mip 或每�
 | UAV (Unordered Access View) | 着色器随机读写                   | Compute shader 输出、RWTexture/RWBuffer |
 | CBV (Constant Buffer View)  | 着色器常量输入（D3D12 显式视图） | 每帧/每物体常量                         |
 
-> [D3D11_USAGE](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_usage)
-
-**GPU 资源如何与 CPU 内存交互（D3D11）？**
+**GPU 资源如何与 CPU 内存交互（ [D3D11_USAGE](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_usage)）？**
 
 | Resource Usage | Default | Immutable | Dynamic | Staging |
 | -------------- | ------- | --------- | ------- | ------- |
@@ -126,16 +115,6 @@ Subresources 用于引用资源内部的单个子资源（如每个 mip 或每�
 > 1. GPU 不能直接读写 Staging 资源，只能通过拷贝到另一个资源来读写
 > 2. Default 资源不能同时对同一个子资源进行读写
 > 3. Dynamic 资源只能是单个子资源，不能是数组，不能有 mipmap
-
-- CPU -> GPU
-  - `D3D11_SUBRESOURCE_DATA* pInitialData` (All)
-  - `ID3D11DeviceContext::Map` (Dynamic|Staging)
-  - `ID3D11DeviceContext::UpdateSubresource` (Default|Staging)
-- GPU -> GPU
-  - `ID3D11DeviceContext::CopyResource` (Default|Staging)
-  - `ID3D11DeviceContext::CopySubresourceRegion` (Default|Staging)
-- GPU -> CPU
-  - `ID3D11DeviceContext::Map` (Staging)
 
 4 种类型在 CPU/GPU 访问性能间做权衡。只有 Dynamic 和 Staging 可用 `Map` 映射到 CPU 虚拟地址，使用完毕后需成对调用 `Unmap`：
 
@@ -174,47 +153,29 @@ D3D12 将底层内存与资源视图拆为三层：`ID3D12Heap`（无类型裸�
 > [Advanced API Performance: Swap Chains](https://developer.nvidia.com/blog/advanced-api-performance-swap-chains/)  
 > [Variable refresh rate displays](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/variable-refresh-rate-displays)
 
-SwapChain 新的构造函数（如 `IDXGIFactory2::CreateSwapChainForHwnd`）通常需要如下步骤
+#### Present Mode：Blt / Flip
 
-- D3D11
+SwapChain 有若干个缓冲区，通常将其中一个作为渲染目标。`SwapEffect` 由两个维度组成：呈现模型（Blt / Flip）和缓冲区内容策略（`DISCARD` / `SEQUENTIAL`）
 
-  1. `CreateDXGIFactory1`
-  2. `IDXGIFactory1::EnumAdapters1`
-  3. `D3D11CreateDevice`
-  4. `IDXGIFactory2::CreateSwapChainForHwnd`
+| 模型 | `DISCARD`                       | `SEQUENTIAL`                       |
+| ---- | ------------------------------- | ---------------------------------- |
+| Blt  | `DXGI_SWAP_EFFECT_DISCARD`      | `DXGI_SWAP_EFFECT_SEQUENTIAL`      |
+| Flip | `DXGI_SWAP_EFFECT_FLIP_DISCARD` | `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` |
 
-- D3D12
-  1. `CreateDXGIFactory1`
-  2. `IDXGIFactory1::EnumAdapters1`
-  3. `D3D12CreateDevice`
-  4. `ID3D12Device::CreateCommandQueue`
-  5. `IDXGIFactory2::CreateSwapChainForHwnd`
-
-SwapChain 有若干个缓冲区，通常将其中一个作为渲染目标，渲染完成后输出到窗口。SwapChain 与 DWM（Desktop Window Manager）有两种工作模型：新的 Flip 和旧的 Blt
-
-Blt 模式下（指定 `DXGI_SWAP_EFFECT_DISCARD` 或 `DXGI_SWAP_EFFECT_SEQUENTIAL`），SwapChain 的后缓冲区需要先位块传输到 DWM 中的前缓冲区，再进行窗口合成，然后显示到屏幕。
-
-Flip 模式下（指定 `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` 或 `DXGI_SWAP_EFFECT_FLIP_DISCARD`），SwapChain 的所有缓冲区与 DWM 共享，节约了一次复制；DWM 读取前缓冲时靠**缓冲区所有权 + GPU 同步**互斥（非 CPU 锁），在读取/扫描完成前不会将前缓冲归还给应用，因此至少需要 2 个缓冲区（高吞吐常用 3 个）：
-
-- `FLIP_DISCARD` vs `FLIP_SEQUENTIAL`：两者共用同一套 `SyncInterval` 规则（是否丢帧由 `SyncInterval` 决定，**`DISCARD` 丢弃的是缓冲区旧像素内容，而非帧**）。`FLIP_DISCARD` 不保留历史像素、允许驱动自由重排缓冲区，性能最佳（现代游戏默认首选）；`FLIP_SEQUENTIAL` 严格顺序轮转并保留历史像素，支持 `Present1` 脏矩形/滚动区域增量更新
-- **前缓冲所有权与顶替规则**：缓冲区一旦 `Present`，所有权即移交 DXGI/DWM，应用不可直接覆写它；但若 `SyncInterval = 0` 且 DWM 尚未开始读该前缓冲，应用可通过写入**另一块**空闲 Back Buffer 并 `Present`，由 DXGI 内部将待显示前缓冲切换为新缓冲、同时把旧缓冲回收归还给应用（`SyncInterval >= 1` 时不可顶替，严格 FIFO 排队）
-- **前缓冲占用时长**：走 DWM 合成（`Composed: Flip`）时仅在 DWM GPU 合成期间占用（约 1~2ms，合成完即释放，故 2 Buffer + `SyncInterval = 0` 也可超刷新率）；绕过 DWM 直出（`Independent Flip` / `Legacy Flip`）时显示器直接扫描前缓冲，不带 `ALLOW_TEARING` 会占用**整整 1 个 VBLANK**（2 Buffer 会被卡在刷新率，需 3 Buffer 才能跑 Mailbox），带 `ALLOW_TEARING` 则在下一帧渲染完立刻切换释放
-- D3D11：只需将索引 0 的缓冲区作为渲染目标，调用 `Present` 后内部自动轮转；**坑：Flip 模式下每次 `Present` 后会自动解绑 RTV，下一帧必须重新 `OMSetRenderTargets`**
-- D3D12：需在每帧通过 `IDXGISwapChain3::GetCurrentBackBufferIndex()` 手动获取当前 back buffer 索引
+**`DISCARD` vs `SEQUENTIAL`（两种模型通用）**：`SEQUENTIAL` 按缓冲区顺序轮转，并保证 `Present` 后保留其内容；`DISCARD` 不保证保留后缓冲区内容。缓冲区轮转顺序不等于帧显示顺序；帧调度由呈现模型和 `SyncInterval` 决定。增量更新中，脏矩形可用于 Blt `SEQUENTIAL` 和 Flip；滚动区域仅支持 Flip。
 
 ![flip](images/flip.png)
 
-SwapChain 提交缓冲区给 DWM 时可以使用 `IDXGISwapChain1::Present1` 的增量更新功能，即脏矩形和滚动区域
+Blt 模式下，`Present` 会将后缓冲区内容复制到 DWM 的 redirection surface，再由 DWM 合成显示；SwapChain 缓冲区不与 DWM 共享。
 
-![dirty](images/dirty.png)
+Flip 模式下，SwapChain 缓冲区与 DWM 共享，合成时可省去一次复制。`Present` 后，缓冲区由 DXGI/DWM 使用，应用不能直接覆写；待系统不再使用后才可复用，期间通过 GPU 同步协调。Flip 至少需要 2 个缓冲区。
 
-假设一共 n 个缓冲区，则作为当前渲染目标的缓冲区中保存的是距今 n 帧前的内容；为了更新当前帧，除了渲染当前帧的脏矩形外，还需要拷贝过去 n-1 帧的脏矩形并集。
+`IDXGIFactory2::CreateSwapChainForHwnd` 为指定的 `HWND` 创建 SwapChain，通过 `DXGI_SWAP_CHAIN_DESC1` 指定格式、缓冲区数量和 `SwapEffect` 等。
 
-![dirty2](images/dirty2.png)
+- D3D11：创建时 `pDevice` 传 `ID3D11Device`；Flip 模式下使用索引 0 的缓冲区，`Present` 后 RTV 会解绑，下一帧需重新调用 `OMSetRenderTargets`
+- D3D12：创建时 `pDevice` 传 Direct 类型的 `ID3D12CommandQueue`，而不是设备；每帧通过 `IDXGISwapChain3::GetCurrentBackBufferIndex()` 获取当前 Back Buffer 索引
 
-对于 Blt 模式，若只有一个缓冲区则无需跟踪脏矩形（每帧全量重绘）；若有多个缓冲区则与 Flip 模式类似。Blt 模式无法使用滚动区域，且多重采样无法与增量更新同时使用。脏矩形更新计算公式如下，0 代表当前缓冲区，buffer 为缓冲区数量。
-
-![dirty3](images/dirty3.png)
+#### Present 流程与帧延迟
 
 完整渲染工作流程（以窗口化 Flip 模式为例）：
 
@@ -236,9 +197,29 @@ SwapChain 提交缓冲区给 DWM 时可以使用 `IDXGISwapChain1::Present1` 的
 
 ![present2](images/present2.png)
 
-> **Present 队列出队时机**：GPU 完成渲染仅表示该帧进入**就绪态（Ready）**，并不立刻出队。真正出队并释放队列槽位（及 Waitable 对象信号量）的时机为：开启 VSync（`SyncInterval >= 1`）时，需等到 **VBLANK 由 DWM / 显示引擎消费切换**后出队（这也是 VSync 会将 CPU 限速在刷新率的原因）；关闭 VSync（`SyncInterval = 0`，适用于所有 Flip Model）时，会取消上一帧剩余 VBLANK 等待，若 VBLANK 前有新帧就绪，旧帧会被**直接顶替丢弃并提前出队**。
+> **Present 队列出队时机**：缓冲被判定为可被释放重用即可出队。GPU 完成渲染仅表示该帧进入**就绪态（Ready）**，并不立刻出队。真正出队并释放队列槽位（及 Waitable 对象信号量）的时机为：开启 VSync（`SyncInterval >= 1`）时，需等到 **VBLANK 由 DWM / 显示引擎消费切换**后出队（这也是 VSync 会将 CPU 限速在刷新率的原因）；关闭 VSync（`SyncInterval = 0`，适用于所有 Flip Model）时，会取消上一帧剩余 VBLANK 等待，若 VBLANK 前有新帧就绪，旧帧会被**直接顶替丢弃并提前出队**。
 
-除此之外，全屏模式或无边框全屏窗口（Independent Flip / Direct Flip）可绕过 DWM 合成直接将应用的 Front Buffer 输出到屏幕，从而降低 DWM 引入的延迟：
+#### VSync 与 Tearing
+
+`IDXGISwapChain::Present(SyncInterval, Flags)` 决定垂直同步与队列调度策略（对应 Vulkan 常见的 `FIFO` / `Mailbox` / `Immediate`）：
+
+| 设置                                             | 对应模式      | 行为                                                                                                                                            |
+| ------------------------------------------------ | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SyncInterval = 0`, `Flags = 0`                  | **Mailbox**   | 关闭 VSync（取消上一帧剩余 VBLANK 等待），渲染完立刻用新帧顶替队列中未显示的旧帧，显示端仍在下一个 VBLANK 切换，不撕裂（类似 Nvidia Fast Sync） |
+| `SyncInterval = 0`, `DXGI_PRESENT_ALLOW_TEARING` | **Immediate** | 不等 VBLANK 立即切出，允许撕裂、延迟最低，且是支持 VRR（G-Sync / FreeSync）的必要条件（需创建时带 `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`）        |
+| `SyncInterval = 1`                               | **FIFO**      | 开启 VSync，严格先进先出，等待 1 个 VBLANK（帧率上限 = 刷新率），不撕裂                                                                         |
+| `SyncInterval = 2`                               | **FIFO**      | 等待 2 个 VBLANK（帧率上限 = 刷新率 / 2），不撕裂                                                                                               |
+
+> 注意：FPS 和延迟表现取决于渲染帧率与屏幕刷新率的关系，以及瓶颈在 CPU 还是 GPU。驱动面板常见策略（如 Nvidia）：Off（关 VSync）、On（开 VSync）、Fast（Mailbox，超过刷新率丢弃多余帧）、Adaptive（类似 `FIFO_RELAXED`，低于刷新率时自动关闭 VSync）、Adaptive Half（半刷新率）。
+
+#### 实际呈现路径与全屏
+
+| 呈现路径                                                                               | 前缓冲占用与复用时机                                                                                                           |
+| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| DWM 合成（`Composed: Flip`）                                                           | DWM 将应用缓冲作为合成输入；读完后即可复用，显示器扫描的是 DWM 合成结果                                                        |
+| 硬件直出（`Independent Flip` / `Hardware Composed: Independent Flip` / `Legacy Flip`） | 显示控制器直接扫描应用缓冲；切换到另一缓冲并停止读取后，旧缓冲才可复用。无撕裂时通常在 VBlank 切换，允许撕裂时可在扫描途中切换 |
+
+全屏模式或无边框全屏窗口（Independent Flip / Direct Flip）可绕过 DWM 合成直接将应用的 Front Buffer 输出到屏幕，从而降低 DWM 引入的延迟：
 
 - `IDXGIFactory::MakeWindowAssociation`：控制是否拦截窗口消息，如 `Alt+Enter` 切换全屏、`Print-Screen` 截屏
 - `IDXGISwapChain::SetFullscreenState`：切换独占全屏模式，通常步骤如下：
@@ -251,19 +232,6 @@ SwapChain 提交缓冲区给 DWM 时可以使用 `IDXGISwapChain1::Present1` 的
 - 全屏模式下如果 Target 大小与 Buffer 大小不匹配，或 `DXGI_MODE_DESC` 刷新率与屏幕不匹配，Flip 模式可能退化（甚至无法走 Direct Flip）
 - 现代实践：D3D12 仍支持 `SetFullscreenState`，但微软已不推荐独占全屏（Win10+ Fullscreen Optimizations 会将独占全屏转为优化无边框全屏）；推荐 **Borderless Fullscreen + Flip Model + `ALLOW_TEARING`**。UWP / `CreateSwapChainForComposition` 不支持独占全屏
 - 注意退出独占全屏模式后再释放 SwapChain
-
-**VSync、PresentMode 与画面撕裂**
-
-`IDXGISwapChain::Present(SyncInterval, Flags)` 决定垂直同步与队列调度策略（对应 Vulkan 常见的 `FIFO` / `Mailbox` / `Immediate`）：
-
-| 设置                                             | 对应模式      | 行为                                                                                                                                            |
-| ------------------------------------------------ | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SyncInterval = 0`, `Flags = 0`                  | **Mailbox**   | 关闭 VSync（取消上一帧剩余 VBLANK 等待），渲染完立刻用新帧顶替队列中未显示的旧帧，显示端仍在下一个 VBLANK 切换，不撕裂（类似 Nvidia Fast Sync） |
-| `SyncInterval = 0`, `DXGI_PRESENT_ALLOW_TEARING` | **Immediate** | 不等 VBLANK 立即切出，允许撕裂、延迟最低，且是支持 VRR（G-Sync / FreeSync）的必要条件（需创建时带 `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`）        |
-| `SyncInterval = 1`                               | **FIFO**      | 开启 VSync，严格先进先出，等待 1 个 VBLANK（帧率上限 = 刷新率），不撕裂                                                                         |
-| `SyncInterval = 2`                               | **FIFO**      | 等待 2 个 VBLANK（帧率上限 = 刷新率 / 2），不撕裂                                                                                               |
-
-> 注意：FPS 和延迟表现取决于渲染帧率与屏幕刷新率的关系，以及瓶颈在 CPU 还是 GPU。驱动面板常见策略（如 Nvidia）：Off（关 VSync）、On（开 VSync）、Fast（Mailbox，超过刷新率丢弃多余帧）、Adaptive（类似 `FIFO_RELAXED`，低于刷新率时自动关闭 VSync）、Adaptive Half（半刷新率）。
 
 **PresentMon 呈现路径**
 
@@ -278,6 +246,20 @@ PresentMon 通过捕获 Windows ETW（DXGI / DWM / `dxgkrnl`）事件，反映�
 | `Hardware: Legacy Flip`               | **否**（绕过 DWM）  | 否             | 传统独占全屏（`SetFullscreenState(TRUE)`），绕过 DWM 但切屏会重设显示模式（Win10/11 FSO 通常会尽量将其转为 `Independent Flip`）                 |
 
 > 关键耦合：真正的 **Immediate**（允许撕裂 / VRR）只在绕过 DWM GPU 合成的硬件直出路径（`Independent Flip` / `Hardware Composed: Independent Flip` / `Legacy Flip`）下生效；退回 `Composed: Flip` 时，即便传 `SyncInterval = 0`，底层实际仍退化为 **Mailbox**，不会撕裂。
+
+#### Present1 增量更新
+
+SwapChain 提交缓冲区给 DWM 时可以使用 `IDXGISwapChain1::Present1` 的增量更新功能，即脏矩形和滚动区域
+
+![dirty](images/dirty.png)
+
+假设一共 n 个缓冲区，则作为当前渲染目标的缓冲区中保存的是距今 n 帧前的内容；为了更新当前帧，除了渲染当前帧的脏矩形外，还需要拷贝过去 n-1 帧的脏矩形并集。
+
+![dirty2](images/dirty2.png)
+
+对于 Blt 模式，若只有一个缓冲区则无需跟踪脏矩形（每帧全量重绘）；若有多个缓冲区则与 Flip 模式类似。Blt 模式无法使用滚动区域，且多重采样无法与增量更新同时使用。脏矩形更新计算公式如下，0 代表当前缓冲区，buffer 为缓冲区数量。
+
+![dirty3](images/dirty3.png)
 
 ### Misc
 
@@ -495,7 +477,7 @@ Render Graph（又称 Frame Graph，源自 Frostbite）把一帧描述为由 pas
 | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | Setup   | 每个 pass 声明读写的资源（创建 transient 资源或 import 外部资源）并注册执行回调                                                                 |
 | Compile | 剔除输出未被使用的 pass；计算资源生命周期；对生命周期不重叠的 transient 资源做 memory aliasing；推导并插入 resource barrier；安排 async compute |
-| Execute | 按拓扑序执行回调录制命令（在 Pass 回调内按输出规格绑定 PSO 并提交 Draw/Dispatch），可多线程录制 command list                                   |
+| Execute | 按拓扑序执行回调录制命令（在 Pass 回调内按输出规格绑定 PSO 并提交 Draw/Dispatch），可多线程录制 command list                                    |
 
 - Transient resource：由 graph 创建，只在本帧内存活；D3D12 中用 placed resource 共享 heap 实现 aliasing，切换时需 aliasing barrier，并用 clear / copy / `DiscardResource` 初始化
 - Imported resource：生命周期由外部管理，如 swap chain back buffer、TAA history，不参与 aliasing
