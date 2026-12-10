@@ -449,38 +449,47 @@ MSAA 要点：
 
 ## Frame Rendering
 
+现代游戏引擎通常通过四层抽象将一帧的渲染逻辑映射到基础 3D API（1 帧 → N 个 Pass → M 个 PSO → K 次 Draw/Dispatch）：
+
+| 引擎抽象            | 职责                                      | 对应底层 3D API（以 D3D12 为例）                                 |
+| ------------------- | ----------------------------------------- | ---------------------------------------------------------------- |
+| **Render Graph**    | 整帧 DAG 编排、显存复用与同步自动化       | `CommandList` 调度、`Resource Barrier`、Placed Resource aliasing |
+| **Render Pass**     | 一个渲染阶段，声明输入/输出资源（RT、DS） | `OMSetRenderTargets`（或 `BeginRenderPass`）+ 阶段前后 Barrier   |
+| **PSO**             | 某类材质/着色器的完整管线状态             | `SetGraphicsRootSignature` + `SetPipelineState`                  |
+| **Draw / Dispatch** | 单个（或 Instanced）Mesh 绘制 / 计算任务  | 绑定 VB/IB 与参数 + `DrawIndexedInstanced` / `Dispatch`          |
+
 ### Render Pass
 
-Pass 是帧中的一个渲染步骤：一组共享输入输出的 draw/dispatch，通过声明「读哪些资源、写哪些资源」与其他 pass 连接
+Pass 是帧中的一个逻辑渲染步骤：一组共享输入输出的 Draw / Dispatch，通过声明「读哪些资源、写哪些资源」与其他 Pass 连接。
 
-典型 deferred rendering 帧：
+典型 Deferred Rendering 帧：
 
-| Pass                  | 输入                                | 输出                                   |
-| --------------------- | ----------------------------------- | -------------------------------------- |
-| Depth Prepass         | 场景几何                            | depth                                  |
-| Shadow                | 场景几何                            | shadow map                             |
-| GBuffer               | 几何、材质纹理、depth               | albedo / normal / roughness 等 RT      |
-| Lighting              | GBuffer、depth、shadow map          | HDR scene color                        |
-| Forward / Transparent | scene color、depth                  | scene color                            |
-| Post Process          | scene color、history、motion vector | TAA、bloom、tonemapping 后的 LDR color |
-| UI                    | LDR color                           | back buffer                            |
+| Pass                  | 输入                                | 输出                                           |
+| --------------------- | ----------------------------------- | ---------------------------------------------- |
+| Depth Prepass（可选） | 场景几何                            | depth                                          |
+| Shadow                | 场景几何                            | shadow map                                     |
+| GBuffer               | 几何、材质纹理、depth               | albedo / normal / roughness / motion vector 等 |
+| Lighting              | GBuffer、depth、shadow map          | HDR scene color                                |
+| Forward / Transparent | scene color、depth                  | scene color（读写混合）                        |
+| Post Process          | scene color、history、motion vector | TAA、bloom、tonemapping 后的 LDR color         |
+| UI                    | LDR color                           | back buffer                                    |
 
-- **Pass 与 PSO**：一个 Pass 可包含 1 个（如全屏后处理）或多个 PSO（如 GBuffer / Forward 按材质切换），通常按 `PSO → RootSignature → 材质/Mesh` 排序以减少 `SetPipelineState` 切换开销
-- **格式契约与 PSO Cache**：D3D12 Graphics PSO 创建时必须与当前 Pass 的 `RTVFormats`、`DSVFormat`、`SampleDesc`（MSAA）严格匹配；工程中通常以 `(Shader, 管线状态, Pass 输出格式/MSAA)` 为 Key 做 **PSO Cache** 与 Render Graph 解耦（Compute PSO 无 RTV/DSV 约束）
-- **串行与并行**：Pass 内多 PSO 在 **API 语义上串行**（保证 OM 深度测试与 Alpha 混合顺序），**CPU 录制可多线程拆分 CommandList 并行**，**GPU 硬件执行时只要无 Barrier 也会跨 PSO 重叠并行**
+- **Pass 与 PSO / Draw**：一个 Pass 可包含 1 个 PSO（如全屏后处理）或多个 PSO（如 GBuffer / Forward 按材质切换），一个 PSO 下可提交多次 Draw。绘制前通常按 `RootSignature → PSO → 材质/Mesh` 排序以减少状态切换开销
+- **格式契约与 PSO Cache**：D3D12 Graphics PSO 创建时必须与所在 Pass 的 `RTVFormats`、`DSVFormat`、`SampleDesc`（MSAA）严格匹配；工程中通常以 `(Shader, 管线状态, Pass 输出规格)` 为 Key 做 **PSO Cache**（Compute PSO 无 RT/DS 约束），把材质定义与具体 Pass 解耦
+- **串行与并行**：Pass 内多 PSO/Draw 在 **API 语义上串行**（OM 对同一像素的深度测试与 Alpha 混合保序）；**CPU 端**可拆为多个 CommandList 多线程录制（各线程独立 Allocator 且不继承管线状态）；**GPU 端**只要无 Barrier，相邻 PSO/Draw 的着色阶段也会流水线重叠执行
 
 ### Render Graph
 
-Render Graph（又称 Frame Graph，源自 Frostbite）把一帧描述为由 pass 和 resource 组成的 DAG，由框架统一管理资源与同步
+Render Graph（又称 Frame Graph，源自 Frostbite）将一帧描述为由 Pass 和 Resource 组成的 DAG，把原本易错的手写 Barrier、显存复用与多线程调度收口给框架统一管理：
 
-| 阶段    | 工作                                                                                                                                            |
-| ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| Setup   | 每个 pass 声明读写的资源（创建 transient 资源或 import 外部资源）并注册执行回调                                                                 |
-| Compile | 剔除输出未被使用的 pass；计算资源生命周期；对生命周期不重叠的 transient 资源做 memory aliasing；推导并插入 resource barrier；安排 async compute |
-| Execute | 按拓扑序执行回调录制命令（在 Pass 回调内按输出规格绑定 PSO 并提交 Draw/Dispatch），可多线程录制 command list                                    |
+| 阶段    | 工作                                                                                                                            |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Setup   | 每个 Pass 声明读写的资源（创建 transient 或 import 外部资源）并注册执行回调                                                     |
+| Compile | 剔除无用 Pass；计算资源生命周期并对不重叠的 transient 资源做 memory aliasing；推导并插入 resource barrier；调度 async compute   |
+| Execute | 按拓扑序由框架插入 barrier 与绑定 Pass 输出（RT/DS），再调用 Pass 回调录制内部的 `PSO + Draw/Dispatch`（可多线程录 CommandList） |
 
-- Transient resource：由 graph 创建，只在本帧内存活；D3D12 中用 placed resource 共享 heap 实现 aliasing，切换时需 aliasing barrier，并用 clear / copy / `DiscardResource` 初始化
-- Imported resource：生命周期由外部管理，如 swap chain back buffer、TAA history，不参与 aliasing
-- 同一资源被多次写入时，每次写入产生新的 versioned handle，用来表达依赖顺序并保持 DAG
-- 有副作用的 pass（如 readback、写入下一帧要用的资源）需标记为不可剔除
-- 实现：UE 的 RDG（`FRDGBuilder::AddPass`），Unity SRP 的 RenderGraph
+- **Transient resource**：仅本帧存活；D3D12 中通过 Placed Resource 共享同一 Heap 实现 aliasing，切换时插 aliasing barrier，并用 clear / copy / `DiscardResource` 初始化
+- **Imported resource**：外部管理生命周期（如 swap chain back buffer、TAA history），不参与 aliasing，进出 Graph 时维护其初始与目标状态
+- **Versioned handle**：同一资源被多次写入时生成新版本 handle，用于表达读写依赖顺序并维持 DAG
+- **不可剔除标记**：有副作用的 Pass（如 readback、写入跨帧资源）需显式标记为不可剔除
+- **常见实现**：UE RDG（`FRDGBuilder::AddPass`）、Unity SRP RenderGraph
