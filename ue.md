@@ -7,24 +7,24 @@
 UE 项目结构围绕 project descriptor、module、target、asset 目录组织：
 
 - `.uproject`: project descriptor，记录 module、plugin、engine association 等
-- `Source/`: C++ source，按 module 拆分
-- `Content/`: `.uasset` / `.umap` 等项目资产，通常挂载到 `/Game/`
 - `Config/`: `.ini` 配置，按层级覆盖
+- `Content/`: `.uasset` / `.umap` 等项目资产，通常挂载到 `/Game/`
+- `Source/`: C++ source，按 module 拆分
 - `Plugins/`: 项目级 plugin，每个 plugin 可有自己的 `Source/`、`Content/`
+- `DerivedDataCache/`: shader、texture 等派生缓存，可再生成
 - `Intermediate/`: UBT / UHT 生成的中间文件，不应依赖或提交
 - `Binaries/`: 编译产物，通常不提交
 - `Saved/`: log、autosave、local config、crash data，通常不提交
-- `DerivedDataCache/`: shader、texture 等派生缓存，可再生成
 
 关键边界：
 
 | 概念    | 文件                     | 作用                                        |
 | ------- | ------------------------ | ------------------------------------------- |
 | Project | `.uproject`              | 项目描述，声明 module、plugin、Engine 版本  |
-| Plugin  | `.uplugin`               | 可复用功能包，可包含 code module 和资产     |
+| Package | `.uasset` / `.umap`      | 资产序列化单元，运行时通过 object path 引用 |
 | Target  | `*.Target.cs`            | 最终构建目标，如 Game / Editor / Server     |
 | Module  | `*.Build.cs` + `Source/` | C++ 编译、链接、加载单元                    |
-| Package | `.uasset` / `.umap`      | 资产序列化单元，运行时通过 object path 引用 |
+| Plugin  | `.uplugin`               | 可复用功能包，可包含 code module 和资产     |
 
 典型 C++ 项目结构：
 
@@ -101,11 +101,12 @@ UE Runtime 的核心不是普通 C++ class hierarchy，而是 `UObject`、Reflec
 `UObject` 是 UE runtime object model 的基础，提供：
 
 - Reflection / metadata
-- Serialization / asset loading
-- Garbage Collection
-- Network Replication 基础能力
-- Blueprint 暴露与调用
-- Class Default Object（`CDO`）和默认属性系统
+  - Editor
+  - Blueprint
+  - Serialization / asset loading
+  - Network Replication
+- CDO (Class Default Object)
+- GC (Garbage Collection)
 
 #### 反射
 
