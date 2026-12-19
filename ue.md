@@ -900,10 +900,6 @@ PBR 重要输入：
 
 ![ue_ui](images/ue_ui.png)
 
-### Level Editor
-
-![ue_ui](images/ue_ui.png)
-
 **Viewport 导航**
 
 - `LMB + drag`: 前后移动 / 左右旋转
